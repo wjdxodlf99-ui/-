@@ -12,8 +12,9 @@ android {
         applicationId = "kr.jti.sajinjari"
         minSdk = 30
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1"
+        val build = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
+        versionCode = build
+        versionName = "0.2-b$build"
     }
 
     buildTypes {

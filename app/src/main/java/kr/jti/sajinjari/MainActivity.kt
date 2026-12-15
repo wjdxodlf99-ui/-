@@ -2,9 +2,14 @@ package kr.jti.sajinjari
 
 import android.Manifest
 import android.content.Context
+import android.content.Intent
 import android.content.IntentSender
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.provider.MediaStore
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -27,22 +32,38 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 private val Teal = Color(0xFF0F6E6A)
 private val TealSoft = Color(0xFFE2EFEE)
 private val Warn = Color(0xFF9D3B2F)
 
-enum class Step { PERMISSION, SCAN, KEEP, RULES, PREVIEW, TRASH, DONE }
-private enum class Pending { NONE, MOVE, TRASH }
+enum class Step { PERMISSION, SCAN, KEEP, RULES, PREVIEW, TRASH, DONE, HISTORY }
+
+/** 화면에 돌아올 때마다 올라가는 숫자. 설정에서 권한을 바꾸고 돌아온 것을 알아채는 데 쓴다. */
+private val resumeTick = mutableIntStateOf(0)
+
+/** 시스템 허용 창의 결과를 코루틴에서 기다리기 위한 자리. */
+private class Waiter { var d: CompletableDeferred<Boolean>? = null }
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
+        CrashLog.install(this)
+        BuildInfo.VERSION = runCatching {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: ""
+        }.getOrDefault("")
         super.onCreate(savedInstanceState)
         setContent {
             MaterialTheme(colorScheme = lightColorScheme(primary = Teal)) {
@@ -50,22 +71,43 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onResume() {
+        super.onResume()
+        resumeTick.intValue++
+    }
 }
+
+private fun canManageMedia(ctx: Context): Boolean =
+    Build.VERSION.SDK_INT >= 31 && MediaStore.canManageMedia(ctx)
+
+private fun isAlive(u: Uri, alive: Map<Long, String>): Boolean {
+    val id = runCatching { android.content.ContentUris.parseId(u) }.getOrNull() ?: return false
+    return alive.containsKey(id)
+}
+
+private fun hasReadPermission(ctx: Context): Boolean =
+    ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_MEDIA_IMAGES) ==
+            PackageManager.PERMISSION_GRANTED
 
 @Composable
 private fun App() {
     val ctx = LocalContextSafe()
     val scope = rememberCoroutineScope()
+    val clipboard = LocalClipboardManager.current
 
     var step by remember { mutableStateOf(Step.PERMISSION) }
+    var returnStep by remember { mutableStateOf(Step.PERMISSION) }
     var busy by remember { mutableStateOf(false) }
     var progress by remember { mutableFloatStateOf(0f) }
     var progressText by remember { mutableStateOf("") }
     var message by remember { mutableStateOf<String?>(null) }
+    var crash by remember { mutableStateOf(CrashLog.read(ctx)) }
 
     var photos by remember { mutableStateOf<List<Photo>>(emptyList()) }
     var groups by remember { mutableStateOf<List<Group>>(emptyList()) }
     var bins by remember { mutableStateOf<List<Group>>(emptyList()) }
+    var history by remember { mutableStateOf<List<HistoryEntry>>(emptyList()) }
 
     var keep by remember { mutableStateOf(KeepMode.ALL) }
     var by by remember { mutableStateOf(SplitBy.PLACE_AND_DATE) }
@@ -78,42 +120,30 @@ private fun App() {
     var sheetFor by remember { mutableStateOf<Group?>(null) }
 
     var movedCount by remember { mutableIntStateOf(0) }
+    var moveFailed by remember { mutableIntStateOf(0) }
     var trashedCount by remember { mutableIntStateOf(0) }
-    var pending by remember { mutableStateOf(Pending.NONE) }
-    var movePlan by remember { mutableStateOf<List<Pair<Uri, String>>>(emptyList()) }
-    var trashPlan by remember { mutableStateOf<List<Uri>>(emptyList()) }
+
+    val tick = resumeTick.intValue
+    val manage = remember(tick) { canManageMedia(ctx) }
 
     fun groupCount(g: Group) = g.photos.count { ex[it.id] != true }
     fun groupBytes(g: Group) = g.photos.filter { ex[it.id] != true }.sumOf { it.size }
     fun isOn(g: Group) = sel[g.key] ?: g.selected
 
+    val waiter = remember { Waiter() }
     val consent = rememberLauncherForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
-        val ok = result.resultCode == android.app.Activity.RESULT_OK
-        when (pending) {
-            Pending.MOVE -> {
-                if (ok) {
-                    busy = true
-                    scope.launch {
-                        movedCount = Actions.applyMove(ctx, movePlan) { d, t ->
-                            progress = if (t == 0) 1f else d.toFloat() / t
-                            progressText = "옮기는 중 $d / $t"
-                        }
-                        busy = false
-                        step = Step.TRASH
-                    }
-                } else message = "권한을 허용하지 않아 옮기지 않았습니다."
-            }
-            Pending.TRASH -> {
-                if (ok) {
-                    trashedCount = trashPlan.size
-                    step = Step.DONE
-                } else message = "권한을 허용하지 않아 휴지통으로 보내지 않았습니다."
-            }
-            Pending.NONE -> {}
-        }
-        pending = Pending.NONE
+        waiter.d?.complete(result.resultCode == android.app.Activity.RESULT_OK)
+        waiter.d = null
+    }
+
+    /** 허용 창을 띄우고 사용자가 누를 때까지 기다린다. */
+    suspend fun ask(sender: IntentSender): Boolean {
+        val d = CompletableDeferred<Boolean>()
+        waiter.d = d
+        consent.launch(IntentSenderRequest.Builder(sender).build())
+        return d.await()
     }
 
     val perms = rememberLauncherForActivityResult(
@@ -123,12 +153,16 @@ private fun App() {
         else message = "사진 접근을 허용해야 정리할 수 있습니다."
     }
 
+    fun onProgress(p: Float, t: String) {
+        scope.launch { progress = p; progressText = t }
+    }
+
     fun startScan() {
         busy = true
         scope.launch {
-            photos = Media.scan(ctx) { p, t -> progress = p; progressText = t }
-            Media.readLocations(ctx, photos) { p, t -> progress = p; progressText = t }
-            Media.readHashes(ctx, photos) { p, t -> progress = p; progressText = t }
+            photos = Media.scan(ctx, ::onProgress)
+            Media.readLocations(ctx, photos, ::onProgress)
+            Media.readHashes(ctx, photos, ::onProgress)
             busy = false
             step = Step.KEEP
         }
@@ -155,6 +189,134 @@ private fun App() {
         }
     }
 
+    /** 앨범으로 옮기기. 300장씩 나눠서 허용 받고 옮긴다. */
+    fun runMove(plan: List<Pair<Uri, String>>, albums: Int) {
+        busy = true
+        scope.launch {
+            val done = ArrayList<MoveRecord>()
+            var err: String? = null
+            var denied = false
+            val chunks = plan.chunked(Actions.BATCH)
+            for ((ci, chunk) in chunks.withIndex()) {
+                progressText = "허용 요청 ${ci + 1} / ${chunks.size}"
+                val ok = try {
+                    ask(Actions.writeRequest(ctx, chunk.map { it.first }))
+                } catch (e: Exception) {
+                    err = err ?: e.toString(); false
+                }
+                if (!ok) { if (err == null) denied = true; break }
+                val base = ci * Actions.BATCH
+                val r = Actions.applyMove(ctx, chunk) { d, _ ->
+                    progress = (base + d).toFloat() / plan.size
+                    progressText = "옮기는 중 ${base + d} / ${plan.size}"
+                }
+                done += r.moved
+                if (err == null) err = r.firstError
+            }
+            History.add(ctx, OpType.MOVE, "앨범 ${albums}개로 옮김", done)
+            movedCount = done.size
+            moveFailed = plan.size - done.size
+            busy = false
+            when {
+                done.isEmpty() && denied -> message = "허용하지 않아 옮기지 않았습니다."
+                done.isEmpty() -> message = "옮기지 못했습니다. 이유: ${err ?: "알 수 없음"}"
+                else -> {
+                    if (moveFailed > 0) {
+                        message = "${done.size}장 옮김, ${moveFailed}장은 못 옮겼습니다." +
+                                (err?.let { " 이유: $it" } ?: "")
+                    }
+                    step = Step.TRASH
+                }
+            }
+        }
+    }
+
+    /** 휴지통으로 보내기. 300장씩 나눠서 허용 받는다. */
+    fun runTrash(uris: List<Uri>) {
+        busy = true
+        scope.launch {
+            val done = ArrayList<MoveRecord>()
+            var err: String? = null
+            var denied = false
+            val chunks = uris.chunked(Actions.BATCH)
+            for ((ci, chunk) in chunks.withIndex()) {
+                progress = ci.toFloat() / chunks.size
+                progressText = "허용 요청 ${ci + 1} / ${chunks.size}"
+                val ok = try {
+                    ask(Actions.trashRequest(ctx, chunk))
+                } catch (e: Exception) {
+                    err = err ?: e.toString(); false
+                }
+                if (!ok) { if (err == null) denied = true; break }
+                done += chunk.map { MoveRecord(it, "") }
+            }
+            History.add(ctx, OpType.TRASH, "휴지통으로 보냄", done)
+            trashedCount = done.size
+            busy = false
+            when {
+                done.isEmpty() && denied -> message = "허용하지 않아 휴지통으로 보내지 않았습니다."
+                done.isEmpty() -> message = "휴지통으로 보내지 못했습니다. 이유: ${err ?: "알 수 없음"}"
+                else -> step = Step.DONE
+            }
+        }
+    }
+
+    /** 기록 하나를 되돌린다. 옮긴 건 원래 폴더로, 휴지통은 꺼낸다. */
+    fun runUndo(e: HistoryEntry) {
+        busy = true
+        scope.launch {
+            progressText = "사진 확인 중"
+            val alive = Actions.currentPaths(
+                ctx, e.items.map { it.uri }, includeTrashed = e.type == OpType.TRASH
+            )
+            val items = e.items.filter { isAlive(it.uri, alive) }
+            val gone = e.items.size - items.size
+            val restored = HashSet<Uri>()
+            var err: String? = null
+            var denied = false
+            val chunks = items.chunked(Actions.BATCH)
+            for ((ci, chunk) in chunks.withIndex()) {
+                progressText = "허용 요청 ${ci + 1} / ${chunks.size}"
+                val uris = chunk.map { it.uri }
+                val ok = try {
+                    ask(
+                        if (e.type == OpType.MOVE) Actions.writeRequest(ctx, uris)
+                        else Actions.trashRequest(ctx, uris, trash = false)
+                    )
+                } catch (x: Exception) {
+                    err = err ?: x.toString(); false
+                }
+                if (!ok) { if (err == null) denied = true; break }
+                if (e.type == OpType.MOVE) {
+                    val base = ci * Actions.BATCH
+                    restored += Actions.restore(ctx, chunk) { d, _ ->
+                        progress = (base + d).toFloat() / items.size
+                        progressText = "되돌리는 중 ${base + d} / ${items.size}"
+                    }
+                } else {
+                    restored += uris
+                }
+            }
+            // 이미 지워진 사진은 되돌릴 수 없으니 기록에서도 정리한다.
+            val drop: Set<Uri> = restored + e.items.map { it.uri }.filter { !isAlive(it, alive) }
+            History.removeItems(ctx, e.id, drop)
+            history = History.load(ctx)
+            busy = false
+            message = buildString {
+                append("${restored.size}장 되돌렸습니다.")
+                if (gone > 0) append(" ${gone}장은 이미 지워져서 되돌릴 수 없습니다.")
+                if (denied) append(" 허용하지 않아 중간에 멈췄습니다.")
+                else if (err != null && restored.size < items.size) append(" 이유: $err")
+            }
+        }
+    }
+
+    fun openHistory() {
+        if (step != Step.HISTORY) returnStep = step
+        history = History.load(ctx)
+        step = Step.HISTORY
+    }
+
     Scaffold(
         topBar = {
             Column(Modifier.padding(horizontal = 16.dp)) {
@@ -162,26 +324,33 @@ private fun App() {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.size(9.dp).clip(RoundedCornerShape(50)).background(Teal))
                     Spacer(Modifier.width(8.dp))
-                    Text("사진자리", fontWeight = FontWeight.ExtraBold, fontSize = 18.sp)
+                    Text("사진자리", fontWeight = FontWeight.ExtraBold, fontSize = 18.sp,
+                        modifier = Modifier.weight(1f))
+                    if (step != Step.HISTORY) {
+                        TextButton(onClick = { openHistory() }, enabled = !busy) {
+                            Text("기록·되돌리기", fontSize = 13.sp)
+                        }
+                    }
                 }
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(8.dp))
             }
         },
         bottomBar = {
             BottomBar(
                 step = step, busy = busy,
-                hint = when (step) {
-                    Step.PREVIEW -> {
+                hint = when {
+                    busy -> progressText
+                    step == Step.PREVIEW -> {
                         val on = groups.filter { isOn(it) }
                         "${on.size}개 묶음 · ${on.sumOf { groupCount(it) }}장"
                     }
-                    Step.TRASH -> {
+                    step == Step.TRASH -> {
                         val on = bins.filter { isOn(it) }
                         val n = on.sumOf { groupCount(it) }
                         if (n == 0) "선택된 항목 없음"
                         else "${n}장 · ${human(on.sumOf { groupBytes(it) })} 확보"
                     }
-                    else -> progressText.takeIf { busy } ?: ""
+                    else -> ""
                 },
                 onBack = {
                     step = when (step) {
@@ -189,6 +358,7 @@ private fun App() {
                         Step.RULES -> Step.KEEP
                         Step.PREVIEW -> Step.RULES
                         Step.TRASH -> Step.PREVIEW
+                        Step.HISTORY -> returnStep
                         else -> step
                     }
                 },
@@ -204,40 +374,22 @@ private fun App() {
                         Step.KEEP -> step = Step.RULES
                         Step.RULES -> buildPreview()
                         Step.PREVIEW -> {
-                            val plan = groups.filter { isOn(it) }.flatMap { g ->
+                            val on = groups.filter { isOn(it) }
+                            val plan = on.flatMap { g ->
                                 g.photos.filter { ex[it.id] != true }.map { it.uri to g.name }
                             }
-                            if (plan.isEmpty()) { buildBins() } else {
-                                movePlan = plan
-                                pending = Pending.MOVE
-                                runCatching {
-                                    consent.launch(
-                                        IntentSenderRequest.Builder(
-                                            Actions.writeRequest(ctx, plan.map { it.first })
-                                        ).build()
-                                    )
-                                }.onFailure { message = "권한 창을 열지 못했습니다: ${it.message}" }
-                            }
+                            if (plan.isEmpty()) buildBins() else runMove(plan, on.size)
                         }
                         Step.TRASH -> {
                             val uris = bins.filter { isOn(it) }
                                 .flatMap { g -> g.photos.filter { ex[it.id] != true }.map { it.uri } }
-                            if (uris.isEmpty()) step = Step.DONE
-                            else {
-                                trashPlan = uris
-                                pending = Pending.TRASH
-                                runCatching {
-                                    consent.launch(
-                                        IntentSenderRequest.Builder(
-                                            Actions.trashRequest(ctx, uris)
-                                        ).build()
-                                    )
-                                }.onFailure { message = "권한 창을 열지 못했습니다: ${it.message}" }
-                            }
+                            if (uris.isEmpty()) step = Step.DONE else runTrash(uris)
                         }
                         Step.DONE -> {
                             step = Step.SCAN; groups = emptyList(); bins = emptyList()
+                            movedCount = 0; moveFailed = 0; trashedCount = 0
                         }
+                        Step.HISTORY -> step = returnStep
                     }
                 }
             )
@@ -256,12 +408,49 @@ private fun App() {
                 Spacer(Modifier.height(12.dp))
             }
 
+            crash?.let { log ->
+                Card(
+                    Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFFFBEAE7))
+                ) {
+                    Column(Modifier.padding(12.dp)) {
+                        Text("지난번에 앱이 꺼진 기록이 있습니다",
+                            fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                        Text("'복사'를 눌러 대화창에 붙여넣어 보내주시면 원인을 고칠 수 있습니다.",
+                            fontSize = 12.sp, color = Color.Gray)
+                        Text(log.lines().take(4).joinToString("\n"), fontSize = 10.sp,
+                            maxLines = 4, overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(top = 6.dp))
+                        Row {
+                            TextButton(onClick = {
+                                clipboard.setText(AnnotatedString(log))
+                                message = "꺼진 기록을 복사했습니다."
+                            }) { Text("복사") }
+                            TextButton(onClick = { CrashLog.clear(ctx); crash = null }) { Text("지우기") }
+                        }
+                    }
+                }
+            }
+
             message?.let {
                 Card(Modifier.fillMaxWidth().padding(bottom = 10.dp)) {
                     Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(it, fontSize = 13.sp, modifier = Modifier.weight(1f))
                         TextButton(onClick = { message = null }) { Text("닫기") }
                     }
+                }
+            }
+
+            if (!manage && Build.VERSION.SDK_INT >= 31 &&
+                (step == Step.PREVIEW || step == Step.TRASH || step == Step.HISTORY)
+            ) {
+                ManageMediaTip {
+                    runCatching {
+                        ctx.startActivity(
+                            Intent(Settings.ACTION_REQUEST_MANAGE_MEDIA,
+                                Uri.parse("package:${ctx.packageName}"))
+                        )
+                    }.onFailure { message = "설정 화면을 열지 못했습니다." }
                 }
             }
 
@@ -302,7 +491,14 @@ private fun App() {
                 Step.DONE -> DoneScreen(
                     albums = groups.count { isOn(it) },
                     moved = movedCount,
+                    failed = moveFailed,
                     trashed = trashedCount
+                )
+                Step.HISTORY -> HistoryScreen(
+                    history = history,
+                    canRead = hasReadPermission(ctx),
+                    busy = busy,
+                    onUndo = { runUndo(it) }
                 )
             }
         }
@@ -322,6 +518,67 @@ private fun App() {
     LaunchedEffect(step) {
         if (step == Step.TRASH && bins.isEmpty() && photos.isNotEmpty()) {
             bins = Media.trashCandidates(photos, protectFav)
+        }
+    }
+}
+
+@Composable
+private fun ManageMediaTip(onOpen: () -> Unit) {
+    Card(
+        Modifier.fillMaxWidth().padding(bottom = 10.dp),
+        colors = CardDefaults.cardColors(containerColor = TealSoft)
+    ) {
+        Column(Modifier.padding(12.dp)) {
+            Text("사진이 많으면 허용 창이 300장마다 뜹니다",
+                fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+            Text("설정에서 '미디어 관리' 권한을 켜면 허용 창 없이 바로 진행됩니다. 꺼도 앱은 그대로 쓸 수 있습니다.",
+                fontSize = 12.sp, color = Color.Gray)
+            TextButton(onClick = onOpen) { Text("미디어 관리 권한 켜기") }
+        }
+    }
+}
+
+@Composable
+private fun HistoryScreen(
+    history: List<HistoryEntry>,
+    canRead: Boolean,
+    busy: Boolean,
+    onUndo: (HistoryEntry) -> Unit
+) {
+    val fmt = remember { SimpleDateFormat("M월 d일 HH:mm", Locale.KOREA) }
+    Column {
+        Text("정리 기록", fontWeight = FontWeight.ExtraBold, fontSize = 22.sp)
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "옮긴 사진은 원래 폴더로, 휴지통으로 보낸 사진은 원래 자리로 되돌립니다. " +
+                    "휴지통은 30일이 지나면 갤러리가 비워서 되돌릴 수 없습니다.",
+            fontSize = 13.sp, color = Color.Gray
+        )
+        Spacer(Modifier.height(12.dp))
+        if (!canRead) {
+            Text("먼저 처음 화면에서 '권한 허용하고 시작'을 눌러주세요.",
+                fontSize = 13.5f.sp, color = Warn)
+        } else if (history.isEmpty()) {
+            Text("되돌릴 기록이 없습니다.", fontSize = 13.5f.sp, color = Color.Gray)
+        } else {
+        LazyColumn(Modifier.fillMaxSize()) {
+            items(history, key = { it.id }) { e ->
+                Row(
+                    Modifier.fillMaxWidth().padding(vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("${e.label} · ${e.items.size}장",
+                            fontWeight = FontWeight.SemiBold, fontSize = 14.5f.sp)
+                        Text(fmt.format(Date(e.id)), fontSize = 12.sp, color = Color.Gray)
+                    }
+                    OutlinedButton(onClick = { onUndo(e) }, enabled = !busy) {
+                        Text("되돌리기")
+                    }
+                }
+                HorizontalDivider()
+            }
+        }
         }
     }
 }
@@ -584,17 +841,18 @@ private fun PhotoSheet(
 }
 
 @Composable
-private fun DoneScreen(albums: Int, moved: Int, trashed: Int) {
+private fun DoneScreen(albums: Int, moved: Int, failed: Int, trashed: Int) {
     Column {
         Text("정리했습니다", fontWeight = FontWeight.ExtraBold, fontSize = 22.sp)
         Spacer(Modifier.height(12.dp))
         StatRow("새로 만든 앨범", "${albums}개")
         StatRow("옮긴 사진", "${moved}장")
+        if (failed > 0) StatRow("못 옮긴 사진", "${failed}장")
         StatRow("휴지통으로 보냄", "${trashed}장")
         Spacer(Modifier.height(14.dp))
         Text(
             "앨범은 갤러리의 ${Actions.ALBUM_ROOT} 아래에 있습니다. " +
-                    "휴지통은 갤러리 앱의 휴지통에서 확인하고 직접 비우시면 됩니다.",
+                    "마음에 들지 않으면 위쪽 '기록·되돌리기'에서 원래대로 돌릴 수 있습니다.",
             fontSize = 13.sp, color = Color.Gray
         )
     }
@@ -613,7 +871,9 @@ private fun BottomBar(
                 Spacer(Modifier.height(8.dp))
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (step != Step.PERMISSION && step != Step.SCAN && step != Step.DONE) {
+                if (step != Step.PERMISSION && step != Step.SCAN && step != Step.DONE &&
+                    step != Step.HISTORY
+                ) {
                     OutlinedButton(onClick = onBack, enabled = !busy) { Text("뒤로") }
                 }
                 Button(
@@ -632,6 +892,7 @@ private fun BottomBar(
                             Step.PREVIEW -> "이대로 앨범 만들기"
                             Step.TRASH -> "휴지통으로 보내기"
                             Step.DONE -> "처음으로"
+                            Step.HISTORY -> "닫기"
                         }
                     )
                 }
