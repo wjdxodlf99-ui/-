@@ -170,6 +170,7 @@ private fun App() {
     val names = remember { mutableStateMapOf<String, String>() }
     var mergeFrom by remember { mutableStateOf<Group?>(null) }
 
+    var madeAlbums by remember { mutableStateOf<List<String>>(emptyList()) }
     var movedCount by remember { mutableIntStateOf(0) }
     var moveFailed by remember { mutableIntStateOf(0) }
     var trashedCount by remember { mutableIntStateOf(0) }
@@ -321,6 +322,11 @@ private fun App() {
             }
             movedCount = done.size
             moveFailed = (plan.size - done.size).coerceAtLeast(0)
+            val nameByUri = plan.toMap()
+            madeAlbums = done.groupingBy { nameByUri[it.uri] ?: "" }.eachCount()
+                .filterKeys { it.isNotEmpty() }
+                .entries.sortedByDescending { it.value }
+                .map { "${it.key} (${it.value}장)" }
             busy = false
             val skipNote = if (skipped > 0) " ${skipped}장은 다른 앱 전용 폴더에 있어서 그대로 뒀습니다." else ""
             when {
@@ -504,6 +510,7 @@ private fun App() {
                         Step.DONE -> {
                             step = Step.SCAN; groups = emptyList(); bins = emptyList()
                             movedCount = 0; moveFailed = 0; trashedCount = 0
+                            madeAlbums = emptyList()
                         }
                         Step.HISTORY -> step = returnStep
                     }
@@ -613,7 +620,7 @@ private fun App() {
                     )
                 }
                 Step.DONE -> DoneScreen(
-                    albums = groups.count { isOn(it) },
+                    albums = madeAlbums,
                     moved = movedCount,
                     failed = moveFailed,
                     trashed = trashedCount
@@ -1085,20 +1092,36 @@ private fun PhotoSheet(
 }
 
 @Composable
-private fun DoneScreen(albums: Int, moved: Int, failed: Int, trashed: Int) {
-    Column {
-        Text("정리했습니다", fontWeight = FontWeight.ExtraBold, fontSize = 22.sp)
-        Spacer(Modifier.height(12.dp))
-        StatRow("새로 만든 앨범", "${albums}개")
-        StatRow("옮긴 사진", "${moved}장")
-        if (failed > 0) StatRow("못 옮긴 사진", "${failed}장")
-        StatRow("휴지통으로 보냄", "${trashed}장")
-        Spacer(Modifier.height(14.dp))
-        Text(
-            "앨범은 갤러리의 ${Actions.ALBUM_ROOT} 아래에 있습니다. " +
-                    "마음에 들지 않으면 위쪽 '기록·되돌리기'에서 원래대로 돌릴 수 있습니다.",
-            fontSize = 13.sp, color = Color.Gray
-        )
+private fun DoneScreen(albums: List<String>, moved: Int, failed: Int, trashed: Int) {
+    LazyColumn(Modifier.fillMaxSize()) {
+        item {
+            Text("정리했습니다", fontWeight = FontWeight.ExtraBold, fontSize = 22.sp)
+            Spacer(Modifier.height(12.dp))
+            StatRow("새로 만든 앨범", "${albums.size}개")
+            StatRow("옮긴 사진", "${moved}장")
+            if (failed > 0) StatRow("못 옮긴 사진", "${failed}장")
+            StatRow("휴지통으로 보냄", "${trashed}장")
+            Spacer(Modifier.height(14.dp))
+            Text(
+                "갤러리 → 앨범에서 아래 이름으로 찾으세요. 바로 안 보이면 앨범 목록의 " +
+                        "'모두 보기'(또는 '기타 앨범')를 눌러보세요. " +
+                        "마음에 들지 않으면 위쪽 '기록·되돌리기'에서 원래대로 돌릴 수 있습니다.",
+                fontSize = 13.sp, color = Color.Gray
+            )
+            if (albums.isNotEmpty()) {
+                Spacer(Modifier.height(12.dp))
+                Text("만든 앨범", fontSize = 12.5f.sp,
+                    fontWeight = FontWeight.SemiBold, color = Color.Gray)
+            }
+        }
+        items(albums) { a ->
+            Text("·  $a", fontSize = 13.5f.sp, modifier = Modifier.padding(vertical = 5.dp))
+        }
+        item {
+            Spacer(Modifier.height(10.dp))
+            Text("파일 위치: 내 파일 → 내장 저장공간 → ${Actions.ALBUM_ROOT}",
+                fontSize = 11.5f.sp, color = Color.Gray)
+        }
     }
 }
 
