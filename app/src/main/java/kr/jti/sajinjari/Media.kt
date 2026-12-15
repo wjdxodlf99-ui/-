@@ -199,7 +199,8 @@ object Media {
         keep: KeepMode,
         by: SplitBy,
         radiusM: Int,
-        unit: DateUnit
+        unit: DateUnit,
+        progress: (Float, String) -> Unit = { _, _ -> }
     ): List<Group> = withContext(Dispatchers.IO) {
         val target = photos.filter { p ->
             if (p.isScreenshot) false
@@ -232,6 +233,7 @@ object Media {
         clusters.sortByDescending { it.items.size }
 
         clusters.forEachIndexed { idx, cl ->
+            progress(idx.toFloat() / clusters.size.coerceAtLeast(1), "장소 이름 찾는 중 ${idx + 1} / ${clusters.size}")
             val placeName = Geo.name(ctx, cl.lat, cl.lon) ?: "장소 ${idx + 1}"
             if (by == SplitBy.PLACE) {
                 out += Group(
@@ -321,23 +323,25 @@ object Media {
 
     // ---------- 휴지통 후보 ----------
 
-    /** 서로 거의 같은 사진 묶음. 각 묶음에서 용량이 가장 큰 1장은 남긴다. */
+    /**
+     * 서로 거의 같은 사진 묶음. 각 묶음에서 용량이 가장 큰 1장은 남긴다.
+     * 묶음의 첫 장과 비교해서만 넣는다. (A~B, B~C 로 이어져 전혀 다른 A 와 C 가
+     * 한 묶음이 되는 일을 막는다.)
+     */
     fun duplicateSets(photos: List<Photo>, maxDistance: Int = 6): List<List<Photo>> {
+        val week = 7L * 24 * 3600 * 1000
         val usable = photos.filter { it.hash != 0L }.sortedBy { it.taken }
-        val parent = IntArray(usable.size) { it }
-        fun find(a: Int): Int { var x = a; while (parent[x] != x) { parent[x] = parent[parent[x]]; x = parent[x] }; return x }
-        fun union(a: Int, b: Int) { val ra = find(a); val rb = find(b); if (ra != rb) parent[rb] = ra }
-
-        for (i in usable.indices) {
-            for (j in i + 1 until usable.size) {
-                if (usable[j].taken - usable[i].taken > 7L * 24 * 3600 * 1000) break
-                val d = java.lang.Long.bitCount(usable[i].hash xor usable[j].hash)
-                if (d <= maxDistance) union(i, j)
+        val sets = ArrayList<MutableList<Photo>>()
+        val open = ArrayList<MutableList<Photo>>()
+        for (p in usable) {
+            open.removeAll { p.taken - it[0].taken > week }
+            val hit = open.firstOrNull {
+                java.lang.Long.bitCount(it[0].hash xor p.hash) <= maxDistance
             }
+            if (hit != null) hit.add(p)
+            else mutableListOf(p).also { open.add(it); sets.add(it) }
         }
-        val buckets = HashMap<Int, MutableList<Photo>>()
-        usable.indices.forEach { buckets.getOrPut(find(it)) { mutableListOf() }.add(usable[it]) }
-        return buckets.values.filter { it.size > 1 }
+        return sets.filter { it.size > 1 }
             .map { set -> set.sortedByDescending { it.size } }
             .sortedByDescending { it.size }
     }

@@ -11,7 +11,9 @@ import android.os.Bundle
 import android.provider.MediaStore
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.setContent
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -65,6 +67,7 @@ class MainActivity : ComponentActivity() {
             packageManager.getPackageInfo(packageName, 0).versionName ?: ""
         }.getOrDefault("")
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         setContent {
             MaterialTheme(colorScheme = lightColorScheme(primary = Teal)) {
                 App()
@@ -86,8 +89,13 @@ private fun isAlive(u: Uri, alive: Map<Long, String>): Boolean {
     return alive.containsKey(id)
 }
 
+/** 안드로이드 13부터 사진 권한 이름이 바뀌었다. 11·12 에서는 예전 권한을 요청해야 한다. */
+private val READ_PERM =
+    if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_IMAGES
+    else Manifest.permission.READ_EXTERNAL_STORAGE
+
 private fun hasReadPermission(ctx: Context): Boolean =
-    ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_MEDIA_IMAGES) ==
+    ContextCompat.checkSelfPermission(ctx, READ_PERM) ==
             PackageManager.PERMISSION_GRANTED
 
 @Composable
@@ -149,7 +157,7 @@ private fun App() {
     val perms = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { granted ->
-        if (granted[Manifest.permission.READ_MEDIA_IMAGES] == true) step = Step.SCAN
+        if (granted[READ_PERM] == true) step = Step.SCAN
         else message = "사진 접근을 허용해야 정리할 수 있습니다."
     }
 
@@ -171,8 +179,9 @@ private fun App() {
     fun buildPreview() {
         busy = true
         progressText = "묶는 중"
+        progress = 0f
         scope.launch {
-            groups = Media.buildGroups(ctx, photos, keep, by, radius, unit)
+            groups = Media.buildGroups(ctx, photos, keep, by, radius, unit, ::onProgress)
             sel.clear(); ex.clear()
             busy = false
             step = Step.PREVIEW
@@ -190,12 +199,23 @@ private fun App() {
     }
 
     /** 앨범으로 옮기기. 300장씩 나눠서 허용 받고 옮긴다. */
-    fun runMove(plan: List<Pair<Uri, String>>, albums: Int) {
+    fun runMove(fullPlan: List<Pair<Uri, String>>, albums: Int) {
         busy = true
+        progress = 0f
         scope.launch {
+            val opId = System.currentTimeMillis()
+            val label = "앨범 ${albums}개로 옮김"
             val done = ArrayList<MoveRecord>()
             var err: String? = null
             var denied = false
+            // 되돌릴 수 없는 폴더(다른 앱 전용 폴더 등)에 있는 사진은 처음부터 건드리지 않는다.
+            progressText = "옮길 수 있는 사진 확인 중"
+            val paths = Actions.currentPaths(ctx, fullPlan.map { it.first })
+            val plan = fullPlan.filter { (u, _) ->
+                val id = runCatching { android.content.ContentUris.parseId(u) }.getOrNull()
+                id != null && Actions.canUndoFrom(paths[id])
+            }
+            val skipped = fullPlan.size - plan.size
             val chunks = plan.chunked(Actions.BATCH)
             for ((ci, chunk) in chunks.withIndex()) {
                 progressText = "허용 요청 ${ci + 1} / ${chunks.size}"
@@ -211,19 +231,22 @@ private fun App() {
                     progressText = "옮기는 중 ${base + d} / ${plan.size}"
                 }
                 done += r.moved
+                History.append(ctx, opId, OpType.MOVE, label, r.moved)
                 if (err == null) err = r.firstError
             }
-            History.add(ctx, OpType.MOVE, "앨범 ${albums}개로 옮김", done)
             movedCount = done.size
-            moveFailed = plan.size - done.size
+            moveFailed = (plan.size - done.size).coerceAtLeast(0)
             busy = false
+            val skipNote = if (skipped > 0) " ${skipped}장은 다른 앱 전용 폴더에 있어서 그대로 뒀습니다." else ""
             when {
-                done.isEmpty() && denied -> message = "허용하지 않아 옮기지 않았습니다."
-                done.isEmpty() -> message = "옮기지 못했습니다. 이유: ${err ?: "알 수 없음"}"
+                done.isEmpty() && denied -> message = "허용하지 않아 옮기지 않았습니다.$skipNote"
+                done.isEmpty() && plan.isEmpty() -> message = "옮길 수 있는 사진이 없습니다.$skipNote"
+                done.isEmpty() -> message = "옮기지 못했습니다. 이유: ${err ?: "알 수 없음"}$skipNote"
                 else -> {
-                    if (moveFailed > 0) {
-                        message = "${done.size}장 옮김, ${moveFailed}장은 못 옮겼습니다." +
-                                (err?.let { " 이유: $it" } ?: "")
+                    if (moveFailed > 0 || skipped > 0) {
+                        message = "${done.size}장 옮겼습니다." +
+                                (if (moveFailed > 0) " ${moveFailed}장은 못 옮겼습니다." +
+                                        (err?.let { " 이유: $it" } ?: "") else "") + skipNote
                     }
                     step = Step.TRASH
                 }
@@ -235,6 +258,7 @@ private fun App() {
     fun runTrash(uris: List<Uri>) {
         busy = true
         scope.launch {
+            val opId = System.currentTimeMillis()
             val done = ArrayList<MoveRecord>()
             var err: String? = null
             var denied = false
@@ -248,9 +272,10 @@ private fun App() {
                     err = err ?: e.toString(); false
                 }
                 if (!ok) { if (err == null) denied = true; break }
-                done += chunk.map { MoveRecord(it, "") }
+                val recs = chunk.map { MoveRecord(it, "") }
+                done += recs
+                History.append(ctx, opId, OpType.TRASH, "휴지통으로 보냄", recs)
             }
-            History.add(ctx, OpType.TRASH, "휴지통으로 보냄", done)
             trashedCount = done.size
             busy = false
             when {
@@ -311,6 +336,24 @@ private fun App() {
         }
     }
 
+    fun goBack() {
+        step = when (step) {
+            Step.KEEP -> Step.SCAN
+            Step.RULES -> Step.KEEP
+            Step.PREVIEW -> Step.RULES
+            Step.TRASH -> Step.PREVIEW
+            Step.HISTORY -> returnStep
+            else -> step
+        }
+    }
+
+    BackHandler(enabled = busy) {
+        message = "작업이 끝날 때까지 기다려 주세요. 지금 나가면 중간에 멈춥니다."
+    }
+    BackHandler(enabled = !busy && step in setOf(
+        Step.KEEP, Step.RULES, Step.PREVIEW, Step.TRASH, Step.HISTORY
+    )) { goBack() }
+
     fun openHistory() {
         if (step != Step.HISTORY) returnStep = step
         history = History.load(ctx)
@@ -319,8 +362,8 @@ private fun App() {
 
     Scaffold(
         topBar = {
-            Column(Modifier.padding(horizontal = 16.dp)) {
-                Spacer(Modifier.height(20.dp))
+            Column(Modifier.windowInsetsPadding(WindowInsets.statusBars).padding(horizontal = 16.dp)) {
+                Spacer(Modifier.height(12.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.size(9.dp).clip(RoundedCornerShape(50)).background(Teal))
                     Spacer(Modifier.width(8.dp))
@@ -352,23 +395,11 @@ private fun App() {
                     }
                     else -> ""
                 },
-                onBack = {
-                    step = when (step) {
-                        Step.KEEP -> Step.SCAN
-                        Step.RULES -> Step.KEEP
-                        Step.PREVIEW -> Step.RULES
-                        Step.TRASH -> Step.PREVIEW
-                        Step.HISTORY -> returnStep
-                        else -> step
-                    }
-                },
+                onBack = { goBack() },
                 onNext = {
                     when (step) {
                         Step.PERMISSION -> perms.launch(
-                            arrayOf(
-                                Manifest.permission.READ_MEDIA_IMAGES,
-                                Manifest.permission.ACCESS_MEDIA_LOCATION
-                            )
+                            arrayOf(READ_PERM, Manifest.permission.ACCESS_MEDIA_LOCATION)
                         )
                         Step.SCAN -> startScan()
                         Step.KEEP -> step = Step.RULES
@@ -864,7 +895,10 @@ private fun BottomBar(
     onBack: () -> Unit, onNext: () -> Unit
 ) {
     Surface(shadowElevation = 8.dp) {
-        Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+        Column(
+            Modifier.windowInsetsPadding(WindowInsets.navigationBars)
+                .padding(horizontal = 16.dp, vertical = 10.dp)
+        ) {
             if (hint.isNotEmpty()) {
                 Text(hint, fontSize = 12.sp, color = Color.Gray,
                     modifier = Modifier.align(Alignment.CenterHorizontally))

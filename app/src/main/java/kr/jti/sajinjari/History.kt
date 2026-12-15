@@ -72,6 +72,18 @@ object History {
         }
     }
 
+    /** 같은 작업(id)에 사진을 덧붙인다. 묶음마다 바로 저장해서 도중에 꺼져도 기록이 남는다. */
+    fun append(ctx: Context, id: Long, type: OpType, label: String, items: List<MoveRecord>) {
+        if (items.isEmpty()) return
+        synchronized(lock) {
+            val list = load(ctx).toMutableList()
+            val i = list.indexOfFirst { it.id == id }
+            if (i >= 0) list[i] = list[i].copy(items = list[i].items + items)
+            else list.add(0, HistoryEntry(id, type, label, items))
+            save(ctx, list.take(MAX))
+        }
+    }
+
     /** 되돌린 사진은 기록에서 뺀다. 다 되돌린 작업은 기록에서 사라진다. */
     fun removeItems(ctx: Context, id: Long, done: Set<Uri>) {
         synchronized(lock) {

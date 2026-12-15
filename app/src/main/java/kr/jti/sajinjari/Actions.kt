@@ -34,6 +34,14 @@ object Actions {
 
     private val IMAGES = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
 
+    /**
+     * 원래 폴더로 되돌려 놓을 수 있는 곳에 있는 사진만 옮긴다.
+     * Android/media/(카톡·왓츠앱 전용 폴더)나 비표준 최상위 폴더는
+     * 한 번 빼내면 다시 넣을 수 없어서 건드리지 않는다.
+     */
+    fun canUndoFrom(path: String?): Boolean =
+        path != null && (path.startsWith("DCIM/") || path.startsWith("Pictures/"))
+
     /** 사진들을 옮길 권한을 요청하는 창. */
     fun writeRequest(ctx: Context, uris: List<Uri>): IntentSender =
         MediaStore.createWriteRequest(ctx.contentResolver, uris).intentSender
