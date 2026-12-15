@@ -29,7 +29,8 @@ data class Photo(
     val inAlbum: Boolean,
     var lat: Double? = null,
     var lon: Double? = null,
-    var hash: Long = 0L
+    var hash: Long = 0L,
+    val modified: Long = 0L
 )
 
 /** 장소·날짜로 묶인 한 덩어리. */
@@ -57,7 +58,10 @@ object Media {
         "Screenshots", "Download", "Downloads", "Restored")
 
     /** MediaStore 전체 훑기. progress 는 0..1. */
-    suspend fun scan(ctx: Context, progress: (Float, String) -> Unit): List<Photo> =
+    /** from 이상 to 미만 기간에 찍은 사진만 돌려준다. null 이면 제한 없음. */
+    suspend fun scan(
+        ctx: Context, from: Long?, to: Long?, progress: (Float, String) -> Unit
+    ): List<Photo> =
         withContext(Dispatchers.IO) {
             val out = ArrayList<Photo>(4096)
             val cols = arrayOf(
@@ -89,6 +93,9 @@ object Media {
                     val bucket = c.getString(iBucket) ?: ""
                     var taken = c.getLong(iTaken)
                     if (taken <= 0L) taken = c.getLong(iMod) * 1000L
+                    n++
+                    if (n % 200 == 0) progress(n.toFloat() / total * 0.35f, "사진 목록 읽는 중 $n")
+                    if ((from != null && taken < from) || (to != null && taken >= to)) continue
                     val shot = bucket.equals("Screenshots", true) ||
                             name.startsWith("Screenshot", true) ||
                             name.startsWith("SmartSelect", true)
@@ -102,11 +109,10 @@ object Media {
                             size = c.getLong(iSize),
                             isScreenshot = shot,
                             isFavorite = c.getInt(iFav) == 1,
-                            inAlbum = !shot && bucket.isNotEmpty() && bucket !in NOT_ALBUM
+                            inAlbum = !shot && bucket.isNotEmpty() && bucket !in NOT_ALBUM,
+                            modified = c.getLong(iMod)
                         )
                     )
-                    n++
-                    if (n % 200 == 0) progress(n.toFloat() / total * 0.35f, "사진 목록 읽는 중 $n")
                 }
             }
             out

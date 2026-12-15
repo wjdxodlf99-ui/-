@@ -18,6 +18,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -46,13 +48,46 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
+import java.util.Calendar
 import java.util.Locale
+import java.util.TimeZone
+import kotlin.math.abs
 
 private val Teal = Color(0xFF0F6E6A)
 private val TealSoft = Color(0xFFE2EFEE)
 private val Warn = Color(0xFF9D3B2F)
 
 enum class Step { PERMISSION, SCAN, KEEP, RULES, PREVIEW, TRASH, DONE, HISTORY }
+
+enum class Period(val label: String) {
+    ALL("전체"), M1("최근 1개월"), M3("최근 3개월"),
+    THIS_YEAR("올해"), LAST_YEAR("작년"), CUSTOM("직접 고르기")
+}
+
+/** 기간을 [시작, 끝) 시각으로. null 은 제한 없음. */
+private fun periodRange(p: Period, cs: Long?, ce: Long?): Pair<Long?, Long?> {
+    val year = Calendar.getInstance().get(Calendar.YEAR)
+    fun startOfYear(y: Int) = Calendar.getInstance().apply { clear(); set(y, 0, 1) }.timeInMillis
+    fun monthsAgo(m: Int) = Calendar.getInstance().apply { add(Calendar.MONTH, -m) }.timeInMillis
+    return when (p) {
+        Period.ALL -> null to null
+        Period.M1 -> monthsAgo(1) to null
+        Period.M3 -> monthsAgo(3) to null
+        Period.THIS_YEAR -> startOfYear(year) to null
+        Period.LAST_YEAR -> startOfYear(year - 1) to startOfYear(year)
+        Period.CUSTOM -> cs to ce
+    }
+}
+
+/** 날짜 선택기가 주는 UTC 자정 값을 이 폰 시간대의 그날 0시로. */
+private fun utcDayToLocal(ms: Long, plusDays: Int = 0): Long {
+    val u = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply { timeInMillis = ms }
+    return Calendar.getInstance().apply {
+        clear()
+        set(u.get(Calendar.YEAR), u.get(Calendar.MONTH), u.get(Calendar.DAY_OF_MONTH))
+        add(Calendar.DAY_OF_MONTH, plusDays)
+    }.timeInMillis
+}
 
 /** 화면에 돌아올 때마다 올라가는 숫자. 설정에서 권한을 바꾸고 돌아온 것을 알아채는 데 쓴다. */
 private val resumeTick = mutableIntStateOf(0)
@@ -127,6 +162,14 @@ private fun App() {
     val ex = remember { mutableStateMapOf<Long, Boolean>() }
     var sheetFor by remember { mutableStateOf<Group?>(null) }
 
+    var period by remember { mutableStateOf(Period.ALL) }
+    var customStart by remember { mutableStateOf<Long?>(null) }
+    var customEnd by remember { mutableStateOf<Long?>(null) }
+    var showPicker by remember { mutableStateOf(false) }
+    var reused by remember { mutableIntStateOf(0) }
+    val names = remember { mutableStateMapOf<String, String>() }
+    var mergeFrom by remember { mutableStateOf<Group?>(null) }
+
     var movedCount by remember { mutableIntStateOf(0) }
     var moveFailed by remember { mutableIntStateOf(0) }
     var trashedCount by remember { mutableIntStateOf(0) }
@@ -137,6 +180,7 @@ private fun App() {
     fun groupCount(g: Group) = g.photos.count { ex[it.id] != true }
     fun groupBytes(g: Group) = g.photos.filter { ex[it.id] != true }.sumOf { it.size }
     fun isOn(g: Group) = sel[g.key] ?: g.selected
+    fun nameOf(g: Group): String = names[g.key]?.trim()?.takeIf { it.isNotEmpty() } ?: g.name
 
     val waiter = remember { Waiter() }
     val consent = rememberLauncherForActivityResult(
@@ -167,13 +211,54 @@ private fun App() {
 
     fun startScan() {
         busy = true
+        progress = 0f
+        val (from, to) = periodRange(period, customStart, customEnd)
         scope.launch {
-            photos = Media.scan(ctx, ::onProgress)
-            Media.readLocations(ctx, photos, ::onProgress)
-            Media.readHashes(ctx, photos, ::onProgress)
+            val list = Media.scan(ctx, from, to, ::onProgress)
+            val locPerm = ContextCompat.checkSelfPermission(
+                ctx, Manifest.permission.ACCESS_MEDIA_LOCATION
+            ) == PackageManager.PERMISSION_GRANTED
+            val cache = ScanCache.load(ctx)
+            val needLoc = ArrayList<Photo>()
+            val needHash = ArrayList<Photo>()
+            val locOk = HashMap<Long, Boolean>()
+            for (p in list) {
+                val c = cache[p.id]?.takeIf { it.mod == p.modified && it.size == p.size }
+                if (c != null && (c.locOk || !locPerm)) {
+                    p.lat = c.lat; p.lon = c.lon; locOk[p.id] = c.locOk
+                } else {
+                    needLoc += p; locOk[p.id] = locPerm
+                }
+                if (c != null && c.hash != 0L) p.hash = c.hash else needHash += p
+            }
+            reused = list.size - needHash.size
+            Media.readLocations(ctx, needLoc, ::onProgress)
+            Media.readHashes(ctx, needHash, ::onProgress)
+            // 전체를 훑었을 때만 지워진 사진 기록을 비운다. 기간만 훑었으면 기존 기록에 덧붙인다.
+            if (from == null && to == null) cache.clear()
+            for (p in list) {
+                cache[p.id] = ScanCache.Entry(
+                    p.modified, p.size, p.lat, p.lon, locOk[p.id] ?: false, p.hash
+                )
+            }
+            ScanCache.save(ctx, cache)
+            photos = list
             busy = false
             step = Step.KEEP
         }
+    }
+
+    fun merge(from: Group, into: Group) {
+        val total = into.photos.size + from.photos.size
+        groups = groups.filter { it.key != from.key }.map {
+            if (it.key == into.key) it.copy(
+                photos = (it.photos + from.photos).sortedBy { p -> p.taken }.toMutableList(),
+                detail = "합친 묶음 · ${total}장"
+            ) else it
+        }
+        message = "'${nameOf(from)}'을(를) '${nameOf(into)}'에 합쳤습니다."
+        mergeFrom = null
+        sheetFor = null
     }
 
     fun buildPreview() {
@@ -182,7 +267,7 @@ private fun App() {
         progress = 0f
         scope.launch {
             groups = Media.buildGroups(ctx, photos, keep, by, radius, unit, ::onProgress)
-            sel.clear(); ex.clear()
+            sel.clear(); ex.clear(); names.clear()
             busy = false
             step = Step.PREVIEW
         }
@@ -407,7 +492,7 @@ private fun App() {
                         Step.PREVIEW -> {
                             val on = groups.filter { isOn(it) }
                             val plan = on.flatMap { g ->
-                                g.photos.filter { ex[it.id] != true }.map { it.uri to g.name }
+                                g.photos.filter { ex[it.id] != true }.map { it.uri to nameOf(g) }
                             }
                             if (plan.isEmpty()) buildBins() else runMove(plan, on.size)
                         }
@@ -487,12 +572,20 @@ private fun App() {
 
             when (step) {
                 Step.PERMISSION -> Intro()
-                Step.SCAN -> ScanScreen(photos, busy)
+                Step.SCAN -> ScanScreen(
+                    photos = photos, busy = busy, reused = reused, period = period,
+                    customLabel = if (customStart != null && customEnd != null)
+                        "${Media.ymd(customStart!!)} – ${Media.ymd(customEnd!! - 1)}" else null,
+                    onPeriod = { p ->
+                        if (p == Period.CUSTOM) showPicker = true
+                        else { period = p; photos = emptyList() }
+                    }
+                )
                 Step.KEEP -> KeepScreen(photos, keep) { keep = it }
                 Step.RULES -> RulesScreen(by, radius, unit,
                     { by = it }, { radius = it }, { unit = it })
                 Step.PREVIEW -> GroupList(
-                    groups, ::isOn, ::groupCount, null,
+                    groups, ::nameOf, ::isOn, ::groupCount, null,
                     onToggle = { g -> sel[g.key] = !isOn(g) },
                     onOpen = { sheetFor = it }
                 )
@@ -514,7 +607,7 @@ private fun App() {
                     }
                     Spacer(Modifier.height(10.dp))
                     GroupList(
-                        bins, ::isOn, ::groupCount, ::groupBytes,
+                        bins, { it.name }, ::isOn, ::groupCount, ::groupBytes,
                         onToggle = { g -> sel[g.key] = !isOn(g) },
                         onOpen = { sheetFor = it }
                     )
@@ -536,13 +629,62 @@ private fun App() {
     }
 
     sheetFor?.let { g ->
+        val editable = step == Step.PREVIEW
         PhotoSheet(
             group = g,
+            title = if (editable) nameOf(g) else g.name,
+            nameValue = names[g.key] ?: g.name,
+            onRename = if (editable) ({ v -> names[g.key] = v }) else null,
+            onMerge = if (editable && groups.size > 1) ({ mergeFrom = g }) else null,
             isExcluded = { id -> ex[id] == true },
             onToggle = { id -> ex[id] = !(ex[id] ?: false) },
             onAll = { g.photos.forEach { ex[it.id] = false } },
             onNone = { g.photos.forEach { ex[it.id] = true } },
             onClose = { sheetFor = null }
+        )
+    }
+
+    mergeFrom?.let { from ->
+        val base = from.photos.minOfOrNull { it.taken } ?: 0L
+        val others = groups.filter { it.key != from.key }
+            .sortedBy { g -> abs((g.photos.minOfOrNull { it.taken } ?: 0L) - base) }
+        AlertDialog(
+            onDismissRequest = { mergeFrom = null },
+            confirmButton = { TextButton(onClick = { mergeFrom = null }) { Text("취소") } },
+            title = { Text("'${nameOf(from)}'을(를) 어디에 합칠까요?", fontSize = 17.sp) },
+            text = {
+                Column {
+                    Text("날짜가 가까운 묶음부터 보여줍니다.", fontSize = 12.sp, color = Color.Gray)
+                    Spacer(Modifier.height(6.dp))
+                    LazyColumn(Modifier.heightIn(max = 380.dp)) {
+                        items(others, key = { it.key }) { g ->
+                            Column(
+                                Modifier.fillMaxWidth().clickable { merge(from, g) }
+                                    .padding(vertical = 10.dp)
+                            ) {
+                                Text(nameOf(g), fontWeight = FontWeight.SemiBold, fontSize = 14.sp,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("${g.photos.size}장 · ${g.detail}", fontSize = 12.sp,
+                                    color = Color.Gray, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            HorizontalDivider()
+                        }
+                    }
+                }
+            }
+        )
+    }
+
+    if (showPicker) {
+        RangePickerDialog(
+            onDismiss = { showPicker = false },
+            onPick = { s0, e0 ->
+                customStart = utcDayToLocal(s0)
+                customEnd = utcDayToLocal(e0, plusDays = 1)
+                period = Period.CUSTOM
+                photos = emptyList()
+                showPicker = false
+            }
         )
     }
 
@@ -645,15 +787,39 @@ private fun Intro() {
 }
 
 @Composable
-private fun ScanScreen(photos: List<Photo>, busy: Boolean) {
+private fun ScanScreen(
+    photos: List<Photo>,
+    busy: Boolean,
+    reused: Int,
+    period: Period,
+    customLabel: String?,
+    onPeriod: (Period) -> Unit
+) {
     Column {
         Text(
             if (photos.isEmpty()) "갤러리를 훑어봅니다" else "${photos.size}장을 찾았습니다",
             fontWeight = FontWeight.ExtraBold, fontSize = 22.sp
         )
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(14.dp))
+        Text("정리할 기간", fontSize = 12.5f.sp,
+            fontWeight = FontWeight.SemiBold, color = Color.Gray)
+        Spacer(Modifier.height(6.dp))
+        Row(
+            Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Period.entries.forEach { p ->
+                FilterChip(
+                    selected = period == p,
+                    onClick = { if (!busy) onPeriod(p) },
+                    label = { Text(if (p == Period.CUSTOM && customLabel != null) customLabel else p.label) }
+                )
+            }
+        }
+        Spacer(Modifier.height(12.dp))
         if (photos.isEmpty()) {
-            Text("사진 수에 따라 몇 분 걸립니다. 위치와 비슷한 사진까지 함께 읽습니다.",
+            Text("처음에는 오래 걸립니다. 한 번 읽은 사진은 기억해 두어서 다음부터는 새 사진만 읽습니다. " +
+                    "처음 써보실 때는 '최근 1개월'처럼 짧은 기간으로 시험해 보세요.",
                 fontSize = 13.5f.sp, color = Color.Gray)
         } else {
             val gps = photos.count { it.lat != null }
@@ -662,7 +828,29 @@ private fun ScanScreen(photos: List<Photo>, busy: Boolean) {
             StatRow("앨범에 들어 있음", "${photos.count { it.inAlbum }}장")
             StatRow("즐겨찾기", "${photos.count { it.isFavorite }}장")
             StatRow("전체 용량", human(photos.sumOf { it.size }))
+            if (reused > 0) StatRow("기억해 둔 정보로 건너뜀", "${reused}장")
         }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RangePickerDialog(onDismiss: () -> Unit, onPick: (Long, Long) -> Unit) {
+    val st = rememberDateRangePickerState()
+    DatePickerDialog(
+        onDismissRequest = onDismiss,
+        confirmButton = {
+            TextButton(
+                enabled = st.selectedStartDateMillis != null,
+                onClick = {
+                    val s0 = st.selectedStartDateMillis ?: return@TextButton
+                    onPick(s0, st.selectedEndDateMillis ?: s0)
+                }
+            ) { Text("확인") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("취소") } }
+    ) {
+        DateRangePicker(state = st, modifier = Modifier.weight(1f))
     }
 }
 
@@ -760,6 +948,7 @@ private fun Choice(title: String, desc: String, on: Boolean, onClick: () -> Unit
 @Composable
 private fun GroupList(
     groups: List<Group>,
+    nameOf: (Group) -> String,
     isOn: (Group) -> Boolean,
     count: (Group) -> Int,
     bytes: ((Group) -> Long)?,
@@ -778,7 +967,7 @@ private fun GroupList(
             ) {
                 Checkbox(checked = isOn(g), onCheckedChange = { onToggle(g) })
                 Column(Modifier.weight(1f).alpha(if (isOn(g)) 1f else 0.5f)) {
-                    Text(g.name, fontWeight = FontWeight.SemiBold, fontSize = 14.5f.sp,
+                    Text(nameOf(g), fontWeight = FontWeight.SemiBold, fontSize = 14.5f.sp,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(g.detail, fontSize = 12.sp, color = Color.Gray,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -810,6 +999,10 @@ private fun GroupList(
 @Composable
 private fun PhotoSheet(
     group: Group,
+    title: String,
+    nameValue: String,
+    onRename: ((String) -> Unit)?,
+    onMerge: (() -> Unit)?,
     isExcluded: (Long) -> Boolean,
     onToggle: (Long) -> Unit,
     onAll: () -> Unit,
@@ -823,7 +1016,8 @@ private fun PhotoSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(Modifier.weight(1f)) {
-                    Text(group.name, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                    Text(title, fontWeight = FontWeight.Bold, fontSize = 16.sp,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(
                         "${group.photos.count { !isExcluded(it.id) }}장 선택 · 전체 ${group.photos.size}장",
                         fontSize = 12.sp, color = Color.Gray
@@ -831,6 +1025,25 @@ private fun PhotoSheet(
                 }
                 TextButton(onClick = onAll) { Text("전체 선택") }
                 TextButton(onClick = onNone) { Text("전체 해제") }
+            }
+            if (onRename != null) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = nameValue,
+                        onValueChange = onRename,
+                        singleLine = true,
+                        label = { Text("앨범 이름") },
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (onMerge != null) {
+                        Spacer(Modifier.width(8.dp))
+                        OutlinedButton(onClick = onMerge) { Text("합치기") }
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
             }
             LazyVerticalGrid(
                 columns = GridCells.Adaptive(76.dp),
