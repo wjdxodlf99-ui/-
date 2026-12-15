@@ -5,7 +5,21 @@
 
 ---
 
-## 1. 빌드하기
+## 0. APK 바로 받기 (GitHub)
+
+`main`에 올릴 때마다 GitHub가 자동으로 APK를 만듭니다 (2~3분).
+
+- **폰에서 최신판 바로 받기:**
+  https://github.com/wjdxodlf99-ui/-/releases/latest/download/sajinjari.apk
+- 지난 빌드들: 저장소의 **Releases** 메뉴
+- 빌드 진행·오류 확인: 저장소의 **Actions** 탭
+
+설치할 때 "출처를 알 수 없는 앱" 허용이 필요합니다.
+새 빌드는 **지우지 말고 그냥 설치**하면 덮어쓰기 됩니다.
+
+---
+
+## 1. 빌드하기 (Android Studio)
 
 1. [Android Studio](https://developer.android.com/studio) 설치 (Ladybug 이상)
 2. 이 폴더를 압축 해제한 뒤 Android Studio에서 **Open** → 폴더 선택
@@ -63,8 +77,7 @@ app/src/main/java/kr/jti/sajinjari/
 
 ## 4. 아직 안 된 것 / 주의
 
-- **컴파일 검증을 못 했습니다.** 이 코드는 빌드 환경 없이 작성했습니다.
-  처음 빌드할 때 오류가 날 수 있으니, 오류 메시지를 그대로 보내주시면 고치겠습니다.
+- 컴파일은 GitHub Actions에서 통과했습니다. **실기기 동작은 아직 확인 전**입니다.
 - 삼성 One UI에서 `RELATIVE_PATH` 변경이 일부 폴더에서 막힐 수 있습니다.
   **반드시 사진 몇 장으로 먼저 시험해 보세요.**
 - 수천 장 스캔은 몇 분 걸리고 폰이 따뜻해집니다. 화면을 켠 채로 두세요.

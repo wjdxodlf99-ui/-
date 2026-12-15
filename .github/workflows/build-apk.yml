@@ -2,7 +2,11 @@ name: APK 빌드
 
 on:
   push:
+    branches: [main]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -22,9 +26,25 @@ jobs:
       - name: 디버그 APK 빌드
         run: ./gradlew assembleDebug --no-daemon --stacktrace
 
-      - name: APK 올리기
+      - name: APK 이름 정리
+        run: cp app/build/outputs/apk/debug/app-debug.apk sajinjari.apk
+
+      - name: APK 올리기 (Actions)
         uses: actions/upload-artifact@v4
         with:
           name: sajinjari-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: sajinjari.apk
           if-no-files-found: error
+
+      - name: 릴리스에 APK 올리기 (폰에서 바로 설치용)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="build-${{ github.run_number }}"
+          MSG="$(git log -1 --pretty=%s)"
+          gh release create "$TAG" sajinjari.apk \
+            --title "사진자리 빌드 ${{ github.run_number }}" \
+            --notes "변경: ${MSG}
+
+          폰에서 아래 sajinjari.apk 를 눌러 받은 뒤 설치하세요." \
+            --latest
